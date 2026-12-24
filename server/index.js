@@ -2469,7 +2469,8 @@ module.exports = definePlugin({
         const albumId = req.body?.albumId || null
         const from = req.body?.from || null
         const to = req.body?.to || null
-        const body = {}
+        // withExif: GPS/date come back with the listing, so "Add" needs no per-asset /immich/asset call.
+        const body = { withExif: true }
         if (albumId) body.albumIds = [albumId]
         if (from) body.takenAfter = from + 'T00:00:00.000Z'
         if (to) body.takenBefore = to + 'T23:59:59.999Z'
@@ -2477,7 +2478,8 @@ module.exports = definePlugin({
           const data = await immichPaginatedAssets(ctx, '/search/metadata', body, 8000, 6000)
           if (data?.error) return { error: data.error }
           return {
-            assets: data.items.map(a => ({ id: a.id, name: a.originalFileName || null })),
+            // hasExif:false (an Immich that ignored withExif) tells the client to fall back to /immich/asset.
+            assets: data.items.map(a => Object.assign(immichAssetToPoint(a), { name: a.originalFileName || null, hasExif: !!a.exifInfo })),
             truncated: data.truncated,
           }
         })

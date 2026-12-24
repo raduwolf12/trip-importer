@@ -131,3 +131,20 @@ test('/parse-polarsteps: full trip.json and chunked steps agree', async () => {
   const chunk = await call('/parse-polarsteps', { stepsChunk: trip.all_steps.slice(1), stepsChunkOffset: 1 })
   assert.deepEqual(chunk.steps, full.steps.slice(1)) // "Stop N" numbering stays global
 })
+
+test('/immich/browse returns exif GPS/date so Add needs no per-asset calls', async () => {
+  let sentBody
+  const fakeFetch = async (url, init) => {
+    sentBody = JSON.parse(init.body)
+    return { ok: true, json: async () => ({ assets: { nextPage: null, items: [
+      { id: 'a1', originalFileName: 'IMG_1.jpg', exifInfo: { latitude: 55.6, longitude: 12.5, dateTimeOriginal: '2026-07-17T10:00:00Z' } },
+      { id: 'a2', originalFileName: 'IMG_2.jpg' },
+    ] } }) }
+  }
+  const { call } = loadServer({ fetch: fakeFetch })
+  const ctx = { log: { info() {}, warn() {}, error() {} }, settings: { get: async k => k === 'immich_base_url' ? 'http://immich' : 'key' } }
+  const res = await call('/immich/browse', { albumId: 'x' }, ctx)
+  assert.equal(sentBody.withExif, true)
+  assert.deepEqual(res.assets[0], { id: 'a1', name: 'IMG_1.jpg', description: null, lat: 55.6, lng: 12.5, date: '2026-07-17', hasExif: true })
+  assert.equal(res.assets[1].hasExif, false)
+})

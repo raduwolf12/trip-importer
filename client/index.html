@@ -2171,7 +2171,9 @@ async function immichConfirmAdd(){
   btn.disabled=true;btn.textContent='Adding…';
   var points=[],skipped=0;
   for(var i=0;i<ids.length;i++){
-    var res=await immichInvoke('/immich/asset',{id:ids[i]});
+    // /immich/browse already carries exif-derived lat/lng/date; only round-trip when it didn't.
+    var res=immichSelected[ids[i]];
+    if(!res||!res.hasExif)res=await immichInvoke('/immich/asset',{id:ids[i]});
     if(res&&!res.error&&typeof res.lat==='number'&&typeof res.lng==='number'){
       points.push({id:ids[i],name:res.name||null,lat:res.lat,lng:res.lng,date:res.date||null});
     }else skipped++;
