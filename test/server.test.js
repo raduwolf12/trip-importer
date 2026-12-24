@@ -148,3 +148,19 @@ test('/immich/browse returns exif GPS/date so Add needs no per-asset calls', asy
   assert.deepEqual(res.assets[0], { id: 'a1', name: 'IMG_1.jpg', description: null, lat: 55.6, lng: 12.5, date: '2026-07-17', hasExif: true })
   assert.equal(res.assets[1].hasExif, false)
 })
+
+test('/immich/browse keeps the pages it has when a later page is too slow', async () => {
+  let now = 0
+  const s = loadServer({ fetch: async (url, init) => {
+    if (JSON.parse(init.body).page > 1) return new Promise((_, rej) => init.signal.addEventListener('abort', () => rej(new Error('aborted'))))
+    now = 5950 // page 1 used nearly the whole 6s budget
+    return { ok: true, json: async () => ({ assets: { nextPage: '2', items: [{ id: 'a1' }] } }) }
+  } })
+  s.fn.Date = class extends Date { static now() { return now } }
+  const ctx = { log: { info() {}, warn() {}, error() {} }, settings: { get: async k => k === 'immich_base_url' ? 'http://immich' : 'key' } }
+  const t0 = Date.now()
+  const res = await s.call('/immich/browse', {}, ctx)
+  assert.ok(Date.now() - t0 < 1000, 'the second page must be aborted at the budget, not after its own 6s')
+  assert.deepEqual(res.assets.map(a => a.id), ['a1'])
+  assert.equal(res.truncated, true)
+})

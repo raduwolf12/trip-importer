@@ -50,10 +50,11 @@ function fakeCtx() {
 
 // Mirrors importOneTarget()'s round loop: windows each source larger than PER_ROUND from the
 // returned progress index, switches to {mode:'existing'} after round 1, stops on progress.done.
-async function runImport(ctx, target, options, PER_ROUND = 3, STEPS_PER_ROUND = PER_ROUND) {
+async function runImport(ctx, target, options, PER_ROUND = 3, STEPS_PER_ROUND = PER_ROUND, callFn = call) {
   const allSteps = target.polarsteps?.steps || []
   const meta = target.polarsteps ? { ...target.polarsteps, steps: [] } : undefined
   const win = (all, off) => all.length > PER_ROUND ? all.slice(off, off + PER_ROUND) : all
+  const offset = (all, off) => all?.length > PER_ROUND ? off || 0 : 0 // a source sent whole has no offset
   let tripConfig = target.tripConfig
   let progress, result, rounds = 0
   const allErrors = []
@@ -64,9 +65,9 @@ async function runImport(ctx, target, options, PER_ROUND = 3, STEPS_PER_ROUND = 
       totalBookings: (target.bookings || []).length,
       totalExpenses: (target.expenses || []).length,
       totalPlaces: (target.places || []).length,
-      bookings: win(target.bookings || [], progress?.bookings || 0), bookingsOffset: progress?.bookings || 0,
-      expenses: win(target.expenses || [], progress?.costs || 0), expensesOffset: progress?.costs || 0,
-      places: win(target.places || [], progress?.places || 0), placesOffset: progress?.places || 0,
+      bookings: win(target.bookings || [], progress?.bookings || 0), bookingsOffset: offset(target.bookings, progress?.bookings),
+      expenses: win(target.expenses || [], progress?.costs || 0), expensesOffset: offset(target.expenses, progress?.costs),
+      places: win(target.places || [], progress?.places || 0), placesOffset: offset(target.places, progress?.places),
     }
     if (meta) {
       const off = progress?.journal || 0
@@ -74,7 +75,7 @@ async function runImport(ctx, target, options, PER_ROUND = 3, STEPS_PER_ROUND = 
         ? { ...meta, steps: allSteps.slice(off, off + STEPS_PER_ROUND), _stepOffset: off, _totalSteps: allSteps.length }
         : target.polarsteps
     }
-    result = await call('/import', body, ctx)
+    result = await callFn('/import', body, ctx)
     assert.equal(result.error, undefined, 'round ' + rounds + ': ' + result.error)
     allErrors.push(...(result.errors || []))
     progress = result.progress
@@ -172,11 +173,13 @@ test('/import: day rows finish (retrying a rate-limited day) before any step is 
     return createDay(...a)
   }
   const steps = [step(1, '2026-01-01'), step(2, '2026-04-30')]
-  const { result, rounds } = await runImport(f.ctx,
+  const { result, rounds, errors } = await runImport(f.ctx,
     { tripConfig: { mode: 'new', title: 'Long' }, polarsteps: { name: 'Long', startDate: '2026-01-01', endDate: '2026-04-30', steps } },
     { importPlaces: true })
   assert.ok(rounds > 1)
   assert.equal(f.of('days.create').length, 120)
+  assert.deepEqual(errors, []) // the retry worked, so nothing failed
+  assert.deepEqual([...f.of('meta.set').find(c => c.args[2] === 'last_import_errors').args[3]], [])
   const lastPlace = result.progress.stepPlaceIds.s2
   assert.ok(f.of('itinerary.assign').some(c => c.args[2] === lastPlace && f.dayDate(c.args[1]) === '2026-04-30'))
 })
@@ -293,4 +296,103 @@ test('/import: journal-only puts the cover into the first entry\'s gallery, once
     assert.equal(f.calls.filter(c => c.name.startsWith('trips.')).length, 0) // no trip in this mode
     assert.ok(log.some(l => l.message.startsWith('Added the Polarsteps cover photo')), 'message survives later rounds')
   }
+})
+
+// TREK's browser client aborts a plugin call after 8s (#24). Geocoding and the cover download
+// advance the fake clock here, as a slow network would.
+function slowServer() {
+  const s = loadServer({ fakeClock: true, fetch: async url => {
+    for (let i = 0; i < 2; i++) s.fn.setTimeout(() => {}, 1200) // under load-server's 2s abort-timer cutoff
+    return /nominatim/.test(url)
+      ? { ok: true, json: async () => ({ address: { city: 'Testville' } }) }
+      : { ok: true, status: 200, headers: { get: () => 'image/jpeg' }, arrayBuffer: async () => new Uint8Array([0xff, 0xd8, 0xff]).buffer }
+  } })
+  const elapsed = []
+  const timedCall = async (...a) => {
+    const t0 = s.fn.Date.now()
+    const r = await s.call(...a)
+    elapsed.push(s.fn.Date.now() - t0)
+    return r
+  }
+  const wait = ms => s.fn.setTimeout(() => {}, ms)
+  return { elapsed, timedCall, wait }
+}
+
+test('/import: no round outlasts the 8s client timeout with slow geocoding, a cover and long stays (#24)', async () => {
+  const { elapsed, timedCall } = slowServer()
+  const f = fakeCtx()
+  const steps = [
+    step(1, '2026-01-01'), step(2, '2026-01-02', { endDate: '2026-03-02' }), step(3, '2026-03-03'),
+    step(4, '2026-03-04', { endDate: '2026-03-30' }), step(5, '2026-03-31'), step(6, '2026-04-01'),
+  ]
+  const { result, errors } = await runImport(f.ctx, {
+    tripConfig: { mode: 'new', title: 'Slow' },
+    polarsteps: { name: 'Slow', startDate: '2026-01-01', endDate: '2026-04-05', coverPhotoUrl: 'https://media.prod.polarsteps.com/c.jpg', summary: 'S', steps },
+    places: [{ lat: 1, lng: 1, date: '2026-01-05' }, { lat: 2, lng: 2, date: '2026-01-06' }, { lat: 3, lng: 3, date: '2026-01-07' }],
+  }, { importJournal: true, importPlaces: true }, 40, 40, timedCall)
+  assert.deepEqual(errors, [])
+  assert.ok(Math.max(...elapsed) <= 6500, 'slowest round took ' + Math.max(...elapsed) + 'ms')
+  assert.equal(f.of('journal.createJourney').length, 2) // temporary cover journey + the real one
+  assert.equal(f.of('journal.createEntry').length, 8) // cover holder, overview, 6 steps
+  assert.equal(f.of('places.create').length, 9)
+  assert.ok(f.of('places.create').every(c => c.args[1].name === 'Testville'))
+  // Every day of the long stays is assigned exactly once, even when queued across rounds.
+  const daysOf = id => f.of('itinerary.assign').filter(c => c.args[2] === result.progress.stepPlaceIds[id]).map(c => f.dayDate(c.args[1]))
+  assert.equal(daysOf('s2').length, 60)
+  assert.equal(new Set(daysOf('s2')).size, 60)
+  assert.equal(daysOf('s4').length, 27)
+})
+
+test('/import-collection: no round outlasts the 8s client timeout with slow geocoding (#24)', async () => {
+  const { elapsed, timedCall } = slowServer()
+  const saved = []
+  const ctx = { log: { info() {}, warn() {}, error() {} }, collections: { create: async () => ({ id: 1 }), savePlace: async p => { saved.push(p.name); return { place: { id: saved.length } } } } }
+  const places = [1, 2, 3, 4, 5].map(n => ({ lat: n, lng: n }))
+  let progress
+  do {
+    const r = await timedCall('/import-collection', { collectionConfig: { mode: 'new' }, places, progress }, ctx)
+    assert.equal(r.error, undefined)
+    progress = r.progress
+  } while (!progress.done && elapsed.length < 50)
+  assert.deepEqual(saved, Array(5).fill('Testville'))
+  assert.ok(Math.max(...elapsed) <= 6500, 'slowest round took ' + Math.max(...elapsed) + 'ms')
+})
+
+test('/import: still progresses when a slow server spends most of each round before the first item (#24)', async () => {
+  const { elapsed, timedCall, wait } = slowServer()
+  const f = fakeCtx()
+  const getDays = f.ctx.trips.getDays
+  f.ctx.trips.getDays = async (...a) => { wait(1300); wait(1300); return getDays(...a) }
+  const { errors } = await runImport(f.ctx, {
+    tripConfig: { mode: 'new', title: 'NAS' },
+    polarsteps: { name: 'NAS', startDate: '2026-07-01', endDate: '2026-07-03', steps: [step(1, '2026-07-01'), step(2, '2026-07-02'), step(3, '2026-07-03')] },
+    places: [{ lat: 1, lng: 1, date: '2026-07-01' }],
+  }, { importJournal: true, importPlaces: true }, 40, 40, timedCall)
+  assert.deepEqual(errors, [])
+  assert.equal(f.of('journal.createEntry').length, 3)
+  assert.equal(f.of('places.create').length, 4)
+  assert.ok(Math.max(...elapsed) < 8000, 'slowest round took ' + Math.max(...elapsed) + 'ms')
+})
+
+test('/import: a stop starting on the last day of a long stay is listed after that stay', async () => {
+  const f = fakeCtx()
+  const steps = [step(1, '2026-07-01', { endDate: '2026-08-10' }), step(2, '2026-08-10'), step(3, '2026-08-11')]
+  const { result } = await runImport(f.ctx, {
+    tripConfig: { mode: 'new', title: 'Stay' }, polarsteps: { name: 'Stay', startDate: '2026-07-01', endDate: '2026-08-11', steps },
+  }, { importPlaces: true, importJournal: true })
+  const { s1, s2 } = result.progress.stepPlaceIds
+  const onDay = f.of('itinerary.assign').filter(c => f.dayDate(c.args[1]) === '2026-08-10').map(c => c.args[2])
+  assert.deepEqual(onDay, [s1, s2])
+})
+
+test('/import: errors from a round that ends early still reach the saved trip warnings', async () => {
+  const f = fakeCtx()
+  const createDay = f.ctx.days.create
+  f.ctx.days.create = async (...a) => { if (/-0[12]-05$/.test(a[1].date)) throw new Error('boom'); return createDay(...a) }
+  // 60 days (~3.6s): the first round ends before journey setup, with the day errors in it.
+  await runImport(f.ctx, {
+    tripConfig: { mode: 'new', title: 'E' }, polarsteps: { name: 'E', startDate: '2026-01-01', endDate: '2026-03-01', steps: [step(1, '2026-01-01')] },
+  }, { importJournal: true })
+  const saved = f.of('meta.set').find(c => c.args[2] === 'last_import_errors').args[3]
+  assert.deepEqual([...saved], ['Day 2026-01-05: boom', 'Day 2026-02-05: boom'])
 })
