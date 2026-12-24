@@ -48,6 +48,9 @@ function safeIsoDate(raw) {
   return Number.isNaN(d.getTime()) ? undefined : d.toISOString()
 }
 const sleep = ms => new Promise(r => setTimeout(r, ms))
+// Worst case for one reverse geocode: its 2.5s abort plus the 1.1s Nominatim spacing. Checked
+// before an item starts, because a started item can't be interrupted.
+const GEOCODE_MS = 3600
 
 function unixToDate(ts) {
   if (!ts) return null
@@ -228,7 +231,7 @@ async function immichFetch(ctx, path, opts) {
   if (!baseUrl || !apiKey) return { error: 'not_configured' }
   const controller = new AbortController()
   // Kept well under the ~8s trek:invoke bridge round-trip ceiling documented above reverseGeocode().
-  const timeout = setTimeout(() => controller.abort(), 6000)
+  const timeout = setTimeout(() => controller.abort(), (opts && opts.timeoutMs) || 6000)
   try {
     const res = await fetch(baseUrl + '/api' + path, {
       method: (opts && opts.method) || 'GET',
@@ -253,9 +256,14 @@ async function immichPaginatedAssets(ctx, path, baseBody, capItems, budgetMs) {
   const items = []
   let page = 1, truncated = false
   for (;;) {
-    if (Date.now() > deadline) { truncated = true; break }
-    const data = await immichFetch(ctx, path, { method: 'POST', body: Object.assign({ size: 1000, page }, baseBody) })
-    if (data?.error) return { error: data.error }
+    const timeoutMs = deadline - Date.now()
+    if (timeoutMs <= 0) { truncated = true; break }
+    const data = await tryAttempt(() => immichFetch(ctx, path, { method: 'POST', timeoutMs, body: Object.assign({ size: 1000, page }, baseBody) }))
+    if (data?.error) {
+      if (!items.length) return { error: data.error }
+      truncated = true // a slow or failed later page must not discard the ones already fetched
+      break
+    }
     const pageItems = Array.isArray(data?.assets?.items) ? data.assets.items : []
     items.push(...pageItems)
     const nextPage = data?.assets?.nextPage
@@ -883,7 +891,7 @@ function instrumentRoutes(routes) {
 }
 
 module.exports = definePlugin({
-  async onLoad(ctx) { ctx.log.info('trip-importer v1.8.0 loaded') },
+  async onLoad(ctx) { ctx.log.info('trip-importer v1.8.1 loaded') },
   routes: instrumentRoutes([
 
     // ── List trips ────────────────────────────────────────────────────────────
@@ -1327,7 +1335,10 @@ module.exports = definePlugin({
         const result = await tryAttempt(async () => {
           const log = []; const errors = []
           const deadline = Date.now() + 6000
-          const withinBudget = () => Date.now() < deadline
+          // needMs only counts once this round has done something: a server slow enough to spend the
+          // reserve before the first item would otherwise never start it, round after round.
+          let worked = false
+          const withinBudget = (needMs = 0) => Date.now() + (worked ? needMs : 0) < deadline
 
           const p = Object.assign({
             collectionId: null, places: 0, placesSaved: 0, placesDuplicate: 0,
@@ -1345,6 +1356,7 @@ module.exports = definePlugin({
               log.push({ type: 'collection', message: 'Created collection: ' + (collectionConfig?.name || 'Imported places') })
             }
             p.collectionId = collectionId
+            worked = true
           }
 
           const placesArr = Array.isArray(places) ? places : []
@@ -1357,15 +1369,17 @@ module.exports = definePlugin({
           if (p.places < total) {
             let i = p.places
             for (; i < offset + placesArr.length; i++) {
-              if (!withinBudget()) break
               const place = placesArr[i - offset]
+              const nameless = !place.name || /^(Saved place|Place \d+)$/.test(place.name)
+              if (!withinBudget(nameless ? GEOCODE_MS : 0)) break
+              worked = true
               try {
                 let name = place.name || null
                 // A generic fallback name (from the parser, when the source had none) is worth
                 // trying to improve via reverse geocoding, same as trip GPS/timeline places do —
                 // but a Google-Maps-saved-place or CSV row usually already has a real name, so
                 // this only fires for the genuinely nameless case.
-                if ((!name || /^(Saved place|Place \d+)$/.test(name)) && withinBudget()) {
+                if (nameless) {
                   try {
                     const geocoded = await reverseGeocode(place.lat, place.lng)
                     if (geocoded) name = geocoded
@@ -1456,7 +1470,10 @@ module.exports = definePlugin({
           // budget exhaustion, and why nothing here may run twice for the same array index — no
           // item is deduplicated server-side, so re-processing an index would create a duplicate.
           const deadline = Date.now() + 6000
-          const withinBudget = () => Date.now() < deadline
+          // needMs only counts once this round has done something: a server slow enough to spend the
+          // reserve before the first item would otherwise never start it, round after round.
+          let worked = false
+          const withinBudget = (needMs = 0) => Date.now() + (worked ? needMs : 0) < deadline
 
           const p = Object.assign({
             journeyId: null, journal: 0, journalEntries: 0, journalDayNotes: 0,
@@ -1480,6 +1497,8 @@ module.exports = definePlugin({
             // directly into the entry's photo gallery via ctx.journal.addEntryPhoto, not just
             // ctx.files.create() the Files tab (see /attach-entry-photo below).
             stepEntryIds: {},
+            // [dayId, placeId] still to assign for the later days of multi-day steps.
+            pendingAssigns: [],
             // placeId/reservationId -> a short source label ('Polarsteps'/'GPS photos'/
             // 'Google Timeline'/a booking type), accumulated across resumed rounds and
             // persisted once to ctx.meta at 'imported_place_sources'/'imported_reservation_sources'
@@ -1491,6 +1510,8 @@ module.exports = definePlugin({
             placeSources: {},
             reservationSources: {},
           }, progressIn || {})
+          const saveErrors = () => { p.errors = (p.errors || []).concat(errors).slice(-30) }
+          const endRoundEarly = () => { saveErrors(); return { ok: true, tripId, log, errors, progress: p } }
 
           // ── 0. Journal-only mode — a standalone journey, no trip at all ────
           // ctx.journal.createJourney's trip_ids is OPTIONAL (confirmed against TREK's actual
@@ -1511,7 +1532,7 @@ module.exports = definePlugin({
             const totalSteps = polarsteps?._totalSteps ?? (stepOffset + steps.length)
             if (!polarsteps || !options?.importJournal) {
               // Must mark done — otherwise the client's resumable loop (which only stops on
-              // progress.done) would keep resending this exact same no-op call up to its 200-round cap.
+              // progress.done) would keep resending this exact same no-op call until the client sees no progress and gives up.
               return { ok: true, tripId: null, log: [{ type: 'journal', message: 'Nothing to import — journal-only mode needs a Polarsteps trip with journal import enabled' }], errors: [], progress: { ...p, done: true } }
             }
             let journeyId = p.journeyId
@@ -1630,6 +1651,7 @@ module.exports = definePlugin({
             })
             tripId = newTrip?.id ?? newTrip?.data?.id
             if (!tripId) throw new Error('Failed to create trip')
+            worked = true
             log.push({ type: 'trip', message: 'Created trip: ' + (tripConfig.title || polarsteps?.name) })
 
             if (polarsteps?.uuid) await attempt(() => ctx.meta.set('trip', tripId, 'polarsteps_uuid', polarsteps.uuid))
@@ -1745,13 +1767,13 @@ module.exports = definePlugin({
               if (!withinBudget()) break
               const dateStr = dateRange[i]
               if (!dayMap[dateStr]) {
+                worked = true
                 try {
                   const day = await ctx.days.create(tripId, { date: dateStr })
                   const dayId = day?.id ?? day?.data?.id
                   if (dayId) { dayMap[dateStr] = dayId; p.daysCreated++ }
                 } catch (e) {
                   const msg = e.message || String(e)
-                  errors.push('Day ' + dateStr + ': ' + msg)
                   // A host rate-limit error is transient, not a real per-date failure — treating it
                   // like one (log-and-move-on) permanently loses that day row, since indices are
                   // never revisited once consumed. Break instead, leaving p.days at THIS index so
@@ -1760,6 +1782,7 @@ module.exports = definePlugin({
                   // here — unlike every other bulk ctx.* loop in this file): the host's dispatch rate
                   // limit kicked in partway through and every remaining date failed the same way.
                   if (/rate limit/i.test(msg)) break
+                  errors.push('Day ' + dateStr + ': ' + msg)
                 }
                 await sleep(60) // stay under the host's ctx.* dispatch rate limit
               }
@@ -1775,9 +1798,7 @@ module.exports = definePlugin({
           // run against an incomplete dayMap (they'd silently skip assignment for dates whose day
           // hasn't been created yet, and — since indices are never revisited — never get another
           // chance to).
-          if (p.days < dateRange.length) {
-            return { ok: true, tripId, log, errors, progress: p }
-          }
+          if (p.days < dateRange.length) return endRoundEarly()
 
           // ── 2. Polarsteps → Journal + Places + Day Notes ───────────────────
           // journalActive (journal entries + day notes) and stepPlacesActive (places from each
@@ -1791,6 +1812,21 @@ module.exports = definePlugin({
           // conditional on journalActive within it.
           const journalActive = !!(polarsteps && options?.importJournal)
           const stepPlacesActive = !!(polarsteps && options?.importPlaces)
+          // A long stay is up to 60 assigns: too slow for one step's share of a round, so they are
+          // queued on progress and drained here across rounds.
+          const drainAssigns = async () => {
+            while (p.pendingAssigns.length && withinBudget()) {
+              worked = true
+              const [dayId, placeId] = p.pendingAssigns.shift()
+              try { await ctx.itinerary.assign(tripId, dayId, placeId) } catch (_e) {}
+              await sleep(60)
+            }
+          }
+          await drainAssigns()
+          // One-time journey setup downloads the cover (3s abort) and makes several ctx calls:
+          // leave it to a fresh round when this one is already partly spent.
+          if (journalActive && !p.journeyId && p.journal < totalSteps && !withinBudget(4500)) return endRoundEarly()
+          if (journalActive && !p.journeyId) worked = true
           if ((journalActive || stepPlacesActive) && p.journal < totalSteps) {
             try {
               // Journey is created ONCE (first call, journeyId not yet known) and reused on every
@@ -1843,8 +1879,12 @@ module.exports = definePlugin({
               } else {
                 let i = p.journal
                 for (; i < stepOffset + steps.length; i++) {
-                  if (!withinBudget()) break
                   const step = steps[i - stepOffset]
+                  const needsGeocode = options.importPlaces && step.location?.lat && !step.location.name?.includes(',')
+                  // A stay's later days go first, so a stop on its last day is listed after it.
+                  await drainAssigns()
+                  if (p.pendingAssigns.length || !withinBudget(needsGeocode ? GEOCODE_MS : 0)) break
+                  worked = true
                   try {
                     // Reverse geocode if no name
                     let placeName = step.location?.name || step.name
@@ -1852,9 +1892,7 @@ module.exports = definePlugin({
 
                     if (options.importPlaces && step.location?.lat != null) {
                       // Geocode for better name if location name is generic
-                      if (step.location.name && step.location.name.includes(',')) {
-                        placeName = step.location.name // already good
-                      } else if (step.location.lat && withinBudget()) {
+                      if (needsGeocode) {
                         try {
                           const geocoded = await reverseGeocode(step.location.lat, step.location.lon)
                           if (geocoded) placeName = geocoded
@@ -1928,9 +1966,7 @@ module.exports = definePlugin({
                       // otherwise every day after day one of a multi-day stay showed nothing on
                       // the itinerary even though the place was genuinely there the whole time.
                       // Capped at 60 days as a sanity limit (mirrors the trip-wide 400-day cap
-                      // elsewhere) — this loop runs inside a single step's own iteration rather
-                      // than as its own resumable section, so an implausibly long span could
-                      // still eat into this round's remaining budget.
+                      // elsewhere). Queued, not assigned here: see drainAssigns above.
                       if (step.endDate) {
                         try {
                           const d = new Date(entryDate + 'T00:00:00Z')
@@ -1938,10 +1974,7 @@ module.exports = definePlugin({
                           d.setUTCDate(d.getUTCDate() + 1)
                           for (let n = 0; d <= end && n < 60; d.setUTCDate(d.getUTCDate() + 1), n++) {
                             const dateStr = d.toISOString().slice(0, 10)
-                            if (dayMap[dateStr]) {
-                              try { await ctx.itinerary.assign(tripId, dayMap[dateStr], placeId) } catch (_e) {}
-                              await sleep(60)
-                            }
+                            if (dayMap[dateStr]) p.pendingAssigns.push([dayMap[dateStr], placeId])
                           }
                         } catch (_e) {}
                       }
@@ -1954,6 +1987,8 @@ module.exports = definePlugin({
               }
             } catch (e) { errors.push('Journal: ' + e.message) }
           }
+
+          await drainAssigns()
 
           // ── Trip cover, set only once the journey exists ───────────────────
           // createJourney copies the first linked trip's cover onto the journey, stripping a
@@ -2008,12 +2043,14 @@ module.exports = definePlugin({
             if (p.places < totalClusters) {
               let i = p.places
               for (; i < clusterOffset + clusters.length; i++) {
-                if (!withinBudget()) break
                 const cluster = clusters[i - clusterOffset]
+                const needsGeocode = !cluster.name || cluster.name.startsWith('Photo location')
+                if (!withinBudget(needsGeocode ? GEOCODE_MS : 0)) break
+                worked = true
                 try {
                   // Reverse geocode for a real place name
                   let name = cluster.name || null
-                  if ((!name || name.startsWith('Photo location')) && withinBudget()) {
+                  if (needsGeocode) {
                     try {
                       name = await reverseGeocode(cluster.lat, cluster.lng)
                       await sleep(1100) // Nominatim rate limit
@@ -2251,7 +2288,7 @@ module.exports = definePlugin({
             log.push({ type: 'costs', message: msg })
           }
 
-          p.done = p.days >= dateRange.length &&
+          p.done = p.days >= dateRange.length && !p.pendingAssigns.length &&
             (!(journalActive || stepPlacesActive) || p.journal >= totalSteps) &&
             (!options?.importPlaces || p.places >= totalClusters) &&
             (!options?.gpxDrawGeometry || !Array.isArray(gpxTracks) || p.gpxTracks >= gpxTracks.length) &&
@@ -2265,7 +2302,7 @@ module.exports = definePlugin({
           // page reload via window.trek.session, and mirrored into ctx.meta once the import
           // finishes so hooks.warningProvider can surface unresolved failures natively in the
           // trip planner even after the wizard is closed — best-effort, never blocks the import.
-          p.errors = (p.errors || []).concat(errors).slice(-30)
+          saveErrors()
           if (p.done && tripId) {
             await attempt(() => ctx.meta.set('trip', tripId, 'last_import_errors', p.errors))
             // Mirrors placeSources/reservationSources (see p init above) into trip meta as one
@@ -2469,7 +2506,8 @@ module.exports = definePlugin({
         const albumId = req.body?.albumId || null
         const from = req.body?.from || null
         const to = req.body?.to || null
-        const body = {}
+        // withExif: GPS/date come back with the listing, so "Add" needs no per-asset /immich/asset call.
+        const body = { withExif: true }
         if (albumId) body.albumIds = [albumId]
         if (from) body.takenAfter = from + 'T00:00:00.000Z'
         if (to) body.takenBefore = to + 'T23:59:59.999Z'
@@ -2477,7 +2515,8 @@ module.exports = definePlugin({
           const data = await immichPaginatedAssets(ctx, '/search/metadata', body, 8000, 6000)
           if (data?.error) return { error: data.error }
           return {
-            assets: data.items.map(a => ({ id: a.id, name: a.originalFileName || null })),
+            // hasExif:false (an Immich that ignored withExif) tells the client to fall back to /immich/asset.
+            assets: data.items.map(a => Object.assign(immichAssetToPoint(a), { name: a.originalFileName || null, hasExif: !!a.exifInfo })),
             truncated: data.truncated,
           }
         })

@@ -2,6 +2,21 @@
 
 All notable changes to the Trip Importer TREK plugin are documented here.
 
+## [1.8.1] - 2026-12-24
+
+### Changed
+- Adding photos from Immich is much faster: their location and date now come with the photo list instead of one request per photo.
+
+### Fixed
+- **Polarsteps photos were uploaded but not linked to journal entries** (#25). Step photos were only recognised when their folder sat inside another folder in the ZIP. If you zip the contents of a single trip folder, the step folders are at the ZIP's root, so every photo was imported as an ordinary photo in Files. They are now matched at any depth.
+- **Step photos fetched from Polarsteps for a bare `trip.json` import** were only added to Files. They now also go into the step's journal entry, including in journal-only mode. The "Upload photos" option was also greyed out for these imports, so they could not be turned on at all.
+- **Photos that can't be added to a journal entry are now reported**, with the reason. These failures used to be ignored.
+- **Imports could fail with "timeout of 8000ms exceeded"** (#24). A round could start a slow place-name lookup, the cover download or a long multi-day stay just before its time was up, and run past TREK's 8-second limit. Slow work now only starts when it fits, and long stays are spread over several rounds. This applies to trip and collection imports.
+- When an import still fails partway, the error says what probably happened (slow server, or the plugin process ran out of memory), and **Undo this import** now covers what the finished rounds created. A failed round is no longer shown as a successful import.
+- **An import could repeat the same request without ever finishing** when a list of 40 or fewer bookings, expenses or places had to be split to fit TREK's request size limit. It now continues where it left off, and any import that stops making progress ends with a message.
+- Errors from an import round that ended early were missing from the trip's saved import warnings.
+- Browsing a large Immich album keeps the photos already listed when a later page is too slow, instead of failing.
+
 ## [1.8.0] - 2026-11-26
 
 ### Fixed

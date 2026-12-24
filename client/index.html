@@ -1143,6 +1143,43 @@ function invoke(path,method,body){
     window.parent.postMessage({type:'trek:invoke',requestId:id,sub:path,method:method||'GET',body:body},'*');
   });
 }
+// A rejected import round can't be retried: the server may still be working on it and its progress
+// is lost, so a retry would create duplicates. Tell the user what to do instead (#24).
+// Trip/calendar/collection lines are only logged by the round that did the work; keep them for the
+// final summary. Every other section re-sends its cumulative total each round.
+function keepOneOffLogs(kept,log){
+  var isOneOff=function(l){return l.type==='trip'||l.type==='days'||l.type==='collection';};
+  kept=kept.filter(function(k){return !log.some(function(l){return l.message===k.message||(l.type==='days'&&k.type==='days');});});
+  return {kept:kept.concat(log.filter(isOneOff)),full:kept.concat(log)};
+}
+function invokeImport(path,body){
+  return invoke(path,'POST',body).catch(function(e){
+    var msg=e&&e.message||String(e);
+    if(/timeout|timed out|EPIPE|crash|network|50[0-4]/i.test(msg))msg+=' — TREK did not answer in time, or the plugin process stopped (often too little memory on the server; an admin can check the plugin error log).';
+    throw new Error(msg);
+  }).then(function(r){
+    if(r&&r.error)throw new Error(r.error); // the whole round failed; per-item problems are in r.errors
+    return r;
+  }).catch(function(e){
+    var refs=(body.progress&&body.progress.createdRefs)||[];
+    var err=new Error(e.message+(refs.length
+      ?' The '+refs.length+' item(s) created before this were kept; "Undo this import" below removes them. The failed step may have left a few more, so check before trying again.'
+      :' Check for a partly created trip or collection before trying again.'));
+    err.refs=refs;err.tripId=(body.tripConfig&&body.tripConfig.tripId)||null;
+    throw err;
+  });
+}
+// Resolves true once several rounds in a row returned the same progress: the import can't finish.
+// Pauses before repeating a round, because the usual cause is TREK's rate limit, which refills.
+function makeStuckCheck(){
+  var last='',same=0;
+  return function(progress){
+    var key=JSON.stringify(Object.assign({},progress,{errors:null}));
+    same=key===last?same+1:0;last=key;
+    if(!same||same>=5)return Promise.resolve(same>=5);
+    return new Promise(function(r){setTimeout(function(){r(false);},1000);});
+  };
+}
 // window.trek.session bridge, hand-rolled (this file doesn't use the vendored design-kit's
 // window.trek — see the CLAUDE.md note on the two parallel bridges — so its session.get/set
 // sugar isn't wired up either). scope:'plugin' only: scope:'trip' fails with NO_TRIP_CONTEXT
@@ -1346,6 +1383,23 @@ async function parsePolarstepsSmart(text,filename,jsonWarnings){
   return metaResult;
 }
 
+// Polarsteps has NO photo path field in trip.json at all: each step's media lives in a sibling
+// folder named "<slug>_<stepId>/photos/*" (confirmed against the community
+// polarsteps-data-parser project). That folder can sit at any depth, including the ZIP root when
+// someone zips one trip's folder contents (#25). "<trip>_<tripId>/photos/*" looks the same, so
+// the id must belong to a parsed step; everything else is returned as an ordinary photo.
+function groupStepPhotos(entries,trips){
+  var stepIds={},byStep={},rest=[],n=0;
+  trips.forEach(function(t){(t.steps||[]).forEach(function(s){if(s.id)stepIds[s.id]=true;});});
+  entries.forEach(function(e){
+    var m=e.path.match(/(?:^|\/)[^\/]+_(\d+)\/photos\/[^\/]+$/i);
+    var file={_zipEntry:e.entry,name:e.name,_fromZip:true};
+    if(!m||!stepIds[m[1]])rest.push(file);
+    else if(n++<5000)(byStep[m[1]]=byStep[m[1]]||[]).push(file); // capped: a long trip can have thousands
+  });
+  return {byStep:byStep,rest:rest};
+}
+
 // ── Analyze files ──────────────────────────────────────────────────────────
 async function doAnalyze(){
   if(!files.length){showSt1('Please drop some files first.','e');return;}
@@ -1387,13 +1441,13 @@ async function doAnalyze(){
   // found" with zero indication *why*, indistinguishable from "there was genuinely nothing to find."
   var jsonWarnings=[];
   // 1. Process ZIPs — extract Polarsteps trip.json(s), step photos, generic photos, and timeline
-  var stepPhotoEntries=[]; // {stepId, path, entry, name} across every zip — read into stepPhotosByStepId below
+  var photoEntries=[]; // {path, entry, name} across every zip — sorted into step/ordinary photos once the trips are parsed
   // Some Polarsteps export shapes reportedly bundle trip data as nested .zip entries rather than
   // flat trip.json files — extractZipEntries() recurses into any .zip entry it finds (capped at
   // depth 3 / 50 nested zips total as a sanity bound) so that shape is covered too, on top of the
   // flat layout every export sample seen so far actually uses.
   var nestedZipBudget={count:0};
-  async function extractZipEntries(zip,depth,tripJsonEntries,photoEntries,nestedZips){
+  async function extractZipEntries(zip,depth,tripJsonEntries){
     var entries=[];
     zip.forEach(function(path,entry){entries.push({path:path,entry:entry});});
     for(var ei=0;ei<entries.length;ei++){
@@ -1408,7 +1462,7 @@ async function doAnalyze(){
         try{
           var nestedBuf=await entry.async('arraybuffer');
           var nestedZip=await JSZip.loadAsync(nestedBuf);
-          await extractZipEntries(nestedZip,depth+1,tripJsonEntries,photoEntries,nestedZips);
+          await extractZipEntries(nestedZip,depth+1,tripJsonEntries);
         }catch(ne){
           console.error('Nested ZIP error:',p,ne);
           jsonWarnings.push('nested zip '+p+': '+(ne&&ne.message||ne));
@@ -1424,13 +1478,6 @@ async function doAnalyze(){
       if(/\.(jpe?g|png)\.json$/i.test(filename))jsonFiles.push({_entry:entry,name:filename,_isTakeoutSidecar:true});
       var ext=(filename.split('.').pop()||'').toLowerCase();
       if(!['jpg','jpeg','png'].includes(ext))continue;
-      // Polarsteps has NO photo path field in trip.json at all — each step's media lives in a
-      // sibling folder named "<slug>_<stepId>/photos/*" (confirmed against the community
-      // polarsteps-data-parser project). These already have a known lat/lon from the step
-      // itself, so they're uploaded separately (attached to that step's place, post-import —
-      // see doImport()) rather than mixed into the generic EXIF/GPS-detection pipeline below.
-      var stepPhotoMatch=p.match(/\/[^\/]+_(\d+)\/photos\/[^\/]+$/i);
-      if(stepPhotoMatch){stepPhotoEntries.push({stepId:stepPhotoMatch[1],entry:entry,name:filename});continue;}
       photoEntries.push({path:p,entry:entry,name:filename});
     }
   }
@@ -1453,34 +1500,18 @@ async function doAnalyze(){
         throw new Error('could not open ('+(zf.size/1e6).toFixed(0)+'MB) — '+(loadErr&&loadErr.message||loadErr));
       }
       var tripJsonEntries=[];
-      var photoEntries=[];
-      await extractZipEntries(zip,0,tripJsonEntries,photoEntries);
+      await extractZipEntries(zip,0,tripJsonEntries);
       if(!tripJsonEntries.length)jsonWarnings.push(zf.name+': no trip.json found inside (checked nested zips too — fine if this zip is only photos/other data, not a Polarsteps export)');
       // ALL Polarsteps trips in this ZIP (including ones found inside nested per-trip zips)
       for(var tje of tripJsonEntries){
         var txt=await tje.entry.async('text');
         jsonFiles.push({_text:txt,name:tje.path});
       }
-      // Collect generic (non-step) photos — bytes are NOT read here (see getFileBuffer()):
-      // a large export can have hundreds of multi-MB photos, and reading them all into
-      // ArrayBuffers up front is exactly what made this wizard fail on a 500MB+ trip. The
-      // entry itself stays decompressable for the rest of the session either way.
-      for(var pe of photoEntries.slice(0,2000)){
-        imgFiles.push({_zipEntry:pe.entry,name:pe.name,_fromZip:true});
-      }
     }catch(e){
       console.error('ZIP error:',zf.name,e);
       jsonWarnings.push(zf.name+': '+(e&&e.message||e));
     }
   }
-  // Group step photo entries by step id (capped — a long trip can have hundreds) so
-  // doImport() can look up "this step's photos" once it knows that step's created placeId.
-  // Bytes are read lazily via getFileBuffer(), same reasoning as the generic photos above.
-  var stepPhotosByStepId={};
-  for(var spe of stepPhotoEntries.slice(0,5000)){
-    (stepPhotosByStepId[spe.stepId]=stepPhotosByStepId[spe.stepId]||[]).push({_zipEntry:spe.entry,name:spe.name});
-  }
-  parsed._stepPhotosByStepId=stepPhotosByStepId; // read by doImport() after places are created
 
   // 2. Process JSON files — Polarsteps (multiple), Google Maps timeline, and Google
   //    Photos Takeout per-photo sidecars ("IMG_1234.jpg.json": photoTakenTime+geoData)
@@ -1572,6 +1603,13 @@ async function doAnalyze(){
       jsonWarnings.push(jf.name+': '+(e&&e.message||e));
     }
   }
+  // Step photos already have a known lat/lon and entry from their step, so doImport() attaches them
+  // after import; the rest join the generic EXIF/GPS pipeline below. Bytes are NOT read here (see
+  // getFileBuffer()): reading hundreds of multi-MB photos up front made this wizard fail on a
+  // 500MB+ trip.
+  var zipPhotos=groupStepPhotos(photoEntries,polarstepsList);
+  parsed._stepPhotosByStepId=zipPhotos.byStep;
+  imgFiles=imgFiles.concat(zipPhotos.rest.slice(0,2000*zipFiles.length));
   if(jsonWarnings.length)notifyUser(jsonWarnings.length+' issue'+(jsonWarnings.length===1?'':'s')+' while reading your files: '+truncateMsg(jsonWarnings.join('; '),400),'warning');
   // Multiple Polarsteps journeys select ALL of them by default — the user deselects any they
   // don't want in the step 2 preview (renderPolarstepsPreview). Each selected journey becomes
@@ -2171,7 +2209,9 @@ async function immichConfirmAdd(){
   btn.disabled=true;btn.textContent='Adding…';
   var points=[],skipped=0;
   for(var i=0;i<ids.length;i++){
-    var res=await immichInvoke('/immich/asset',{id:ids[i]});
+    // /immich/browse already carries exif-derived lat/lng/date; only round-trip when it didn't.
+    var res=immichSelected[ids[i]];
+    if(!res||!res.hasExif)res=await immichInvoke('/immich/asset',{id:ids[i]});
     if(res&&!res.error&&typeof res.lat==='number'&&typeof res.lng==='number'){
       points.push({id:ids[i],name:res.name||null,lat:res.lat,lng:res.lng,date:res.date||null});
     }else skipped++;
@@ -2685,7 +2725,9 @@ async function prepareStep3(){
   // photos (parsed._stepPhotosByStepId) never touch that array, so a ZIP-only import used to
   // leave this checkbox disabled even though there were photos to import (into the journal
   // entry, if nothing else).
-  setOptAvail('opt-photos-wrap',imgFiles.length>0||Object.keys(parsed._stepPhotosByStepId||{}).length>0);
+  // A bare trip.json has neither, but its steps can name a photo to fetch from Polarsteps.
+  var anyStepMedia=tripTargets.some(function(t){return !!t.polarsteps&&(t.polarsteps.steps||[]).some(function(s){return !!s.mediaUrl;});});
+  setOptAvail('opt-photos-wrap',imgFiles.length>0||Object.keys(parsed._stepPhotosByStepId||{}).length>0||anyStepMedia);
   toggleJournalOnly(); // resync dependent checkbox disabled-states in case availability just changed
 
   // Pre-select the most common currency actually detected in the source data (falls back to
@@ -2995,11 +3037,10 @@ function setOptAvail(id,avail){
 // prepareStep3()/renderTripTargets() — this function only knows about the journalOnly override).
 function toggleJournalOnly(){
   var on=document.getElementById('opt-journal-only').checked;
-  // opt-photos-wrap is deliberately NOT in this list: a step's own embedded ZIP photos still
-  // attach directly into its journal entry via ctx.journal.addEntryPhoto (/attach-entry-photo),
-  // which needs no trip/place at all — only the place-linked upload path (loose imgFiles,
-  // the media-CDN fallback) is meaningless here, and those already no-op on their own
-  // result.tripId guard since journal-only mode never creates a trip.
+  // opt-photos-wrap is deliberately NOT in this list: a step's own photos (from the ZIP, or
+  // fetched from Polarsteps) still attach directly into its journal entry via
+  // ctx.journal.addEntryPhoto (/attach-entry-photo), which needs no trip/place at all. Only loose
+  // imgFiles are meaningless here, and those already no-op on their own result.tripId guard.
   ['opt-places-wrap','opt-bookings-wrap','opt-costs-wrap','opt-daynotes-wrap'].forEach(function(id){
     var el=document.getElementById(id);
     var input=el.querySelector('input');
@@ -3057,38 +3098,44 @@ async function doImportCollection(){
   // own notes on the confirmed ~100KB plugin-route body-size ceiling) — a large saved-places
   // export is capped to PLACES_PER_ROUND per call rather than sent whole.
   var PLACES_PER_ROUND=40;
-  var progress=undefined,result=null,round=0,allErrors=[];
-  do{
+  var progress=undefined,result=null,round=0,allErrors=[],oneOffLogs=[],isStuck=makeStuckCheck(),failed=null;
+  try{do{
     round++;
     var callBody={collectionConfig:collectionConfig,progress:progress,totalPlaces:selected.length};
     var offset=progress?progress.places||0:0;
     callBody.places=selected.slice(offset,offset+PLACES_PER_ROUND);
     callBody.placesOffset=offset;
-    result=await invoke('/import-collection','POST',callBody);
+    result=await invokeImport('/import-collection',callBody);
     // Switch to 'existing' after the first round, same reason the trip flow does this for
     // tripConfig — a NEW collection must only ever be created once, on round 1.
     collectionConfig={mode:'existing',collectionId:result.collectionId};
     progress=result.progress||{done:true};
     if(result.errors&&result.errors.length)allErrors=allErrors.concat(result.errors);
+    var logs=keepOneOffLogs(oneOffLogs,result.log||[]);oneOffLogs=logs.kept;
     (result.log||[]).forEach(function(l){
       if(progress.done)setProgDone('coll-places',l.message);
       else setProgUpdate('coll-places',l.message);
     });
     if(!progress.done)setProgUpdate('coll-places','Resuming — round '+(round+1)+'…');
     rh();
-  }while(!progress.done&&round<200);
-  if(round>=200)allErrors.push('Import stopped after 200 rounds — please report this');
+  }while(!progress.done&&!(await isStuck(progress)));}catch(e){failed=e;}
+  if(logs&&result)result.log=logs.full;
+  if(!failed&&!progress.done)allErrors.push('Import stopped early because it was no longer making progress — please report this');
 
   var importRefs=(progress&&progress.createdRefs)||[];
 
+  if(failed){
+    var errDiv=document.createElement('div');errDiv.className='et';errDiv.textContent='Import failed: '+failed.message;
+    prog.appendChild(errDiv);
+  }
   var banner=document.createElement('div');banner.className='result-banner';banner.style.marginTop='10px';
-  var logHtml=(result.log||[]).map(function(l){
+  var logHtml=((result&&result.log)||[]).map(function(l){
     return '<div class="result-item">'+(l.type==='collection'?'🗂️':'📍')+' '+escHtml(l.message)+'</div>';
   }).join('');
   banner.innerHTML='<div class="result-title"><svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><path d="m9 11 3 3L22 4"/></svg> Imported</div>'+
     '<div class="result-items">'+logHtml+'</div>'+
     (allErrors.length?'<div style="margin-top:8px;font-size:12px;color:var(--warning);">'+allErrors.length+' warning'+(allErrors.length===1?'':'s')+': '+allErrors.slice(0,2).map(function(e){return escHtml(e);}).join('; ')+'</div>':'');
-  prog.appendChild(banner);
+  if(!failed)prog.appendChild(banner);
 
   window._lastImportBatches=[{tripId:null,refs:importRefs}];
   document.getElementById('done-row').style.display='flex';
@@ -3210,6 +3257,7 @@ async function doImport(){
     }catch(e){
       var errDiv=document.createElement('div');errDiv.className='et';errDiv.textContent='Import failed for "'+target.label+'": '+e.message;
       section.appendChild(errDiv);
+      if(e.refs&&e.refs.length)batches.push({tripId:e.tripId,refs:e.refs}); // so Undo covers the finished rounds
     }
     rh();
   }
@@ -3524,7 +3572,7 @@ async function importOneTarget(target,options,progList,isPdfTarget){
     kmlTracks:options.kmlDrawGeometry?(target.kmlTracks||[]):[],
     options,
   };
-  var progress=undefined,result=null,round=0,allErrors=[];
+  var progress=undefined,result=null,round=0,allErrors=[],oneOffLogs=[],isStuck=makeStuckCheck();
   do{
     round++;
     // Inject just this round's window for whichever sources are actually large — a source at
@@ -3538,27 +3586,25 @@ async function importOneTarget(target,options,progList,isPdfTarget){
       var stepSlice=allSteps.slice(stepOffset,stepOffset+stepLimit);
       callBody.polarsteps=Object.assign({},polarstepsMeta,{steps:stepSlice,_stepOffset:stepOffset,_totalSteps:allSteps.length});
     }
-    var bookingsOffset=0,bookingsLimit=BOOKINGS_PER_ROUND;
+    var bookingsOffset=progress?progress.bookings||0:0,bookingsLimit=BOOKINGS_PER_ROUND;
     if(allBookings.length>BOOKINGS_PER_ROUND){
-      bookingsOffset=progress?progress.bookings||0:0;
       callBody.bookings=allBookings.slice(bookingsOffset,bookingsOffset+bookingsLimit);
       callBody.bookingsOffset=bookingsOffset;
     }
-    var expensesOffset=0,expensesLimit=EXPENSES_PER_ROUND;
+    var expensesOffset=progress?progress.costs||0:0,expensesLimit=EXPENSES_PER_ROUND;
     if(allExpenses.length>EXPENSES_PER_ROUND){
-      expensesOffset=progress?progress.costs||0:0;
       callBody.expenses=allExpenses.slice(expensesOffset,expensesOffset+expensesLimit);
       callBody.expensesOffset=expensesOffset;
     }
-    var placesOffset=0,placesLimit=PLACES_PER_ROUND;
+    var placesOffset=progress?progress.places||0:0,placesLimit=PLACES_PER_ROUND;
     if(allPlaces.length>PLACES_PER_ROUND){
-      placesOffset=progress?progress.places||0:0;
       callBody.places=allPlaces.slice(placesOffset,placesOffset+placesLimit);
       callBody.placesOffset=placesOffset;
     }
     // The per-round caps above are item counts, but one Polarsteps stop can contain a long
     // story. Keep the actual JSON request below TREK's plugin-route limit by shrinking any
-    // active window before invoking the route.
+    // active window before invoking the route. A source sent whole has no offset until it is
+    // shrunk here; it then needs one, or every round would resend the same first part.
     while(JSON.stringify(callBody).length>IMPORT_MAX_JSON_BYTES){
       var shrunk=false;
       if(callBody.polarsteps&&callBody.polarsteps.steps&&callBody.polarsteps.steps.length>1){
@@ -3568,19 +3614,22 @@ async function importOneTarget(target,options,progList,isPdfTarget){
       }else if(callBody.bookings&&callBody.bookings.length>1){
         bookingsLimit=Math.max(1,Math.floor(callBody.bookings.length/2));
         callBody.bookings=allBookings.slice(bookingsOffset,bookingsOffset+bookingsLimit);
+        callBody.bookingsOffset=bookingsOffset;
         shrunk=true;
       }else if(callBody.expenses&&callBody.expenses.length>1){
         expensesLimit=Math.max(1,Math.floor(callBody.expenses.length/2));
         callBody.expenses=allExpenses.slice(expensesOffset,expensesOffset+expensesLimit);
+        callBody.expensesOffset=expensesOffset;
         shrunk=true;
       }else if(callBody.places&&callBody.places.length>1){
         placesLimit=Math.max(1,Math.floor(callBody.places.length/2));
         callBody.places=allPlaces.slice(placesOffset,placesOffset+placesLimit);
+        callBody.placesOffset=placesOffset;
         shrunk=true;
       }
       if(!shrunk)break;
     }
-    result=await invoke('/import','POST',callBody);
+    result=await invokeImport('/import',callBody);
 
     // A brand-new-trip import can detect it's re-importing a Polarsteps trip that was already
     // imported before (matched by the trip's own stable uuid, stored via ctx.meta the first
@@ -3616,14 +3665,16 @@ async function importOneTarget(target,options,progList,isPdfTarget){
     // result.log messages are cumulative totals (server-side), safe to just redisplay each round.
     // result.errors are per-round (only errors from items processed THIS round), so accumulate them.
     if(result.errors&&result.errors.length)allErrors=allErrors.concat(result.errors);
+    var logs=keepOneOffLogs(oneOffLogs,result.log||[]);oneOffLogs=logs.kept;
     (result.log||[]).forEach(function(l){
       if(l.type==='trip'||progress.done)setProgDone(kp+l.type,l.message);
       else setProgUpdate(kp+l.type,l.message);
     });
     if(!progress.done)setProgUpdate(kp+(options.journalOnly?'journal':'trip'),'Resuming — round '+(round+1)+'…');
     rh();
-  }while(!progress.done&&round<200);
-  if(round>=200)allErrors.push('Import stopped after 200 rounds — please report this');
+  }while(!progress.done&&!(await isStuck(progress)));
+  if(logs)result.log=logs.full;
+  if(!progress.done)allErrors.push('Import stopped early because it was no longer making progress — please report this');
 
   // progress.createdRefs is cumulative server-side (every /import round appends to it, never
   // resets it) — this is the full list already. The PDF-attach/photo-upload loops below run
@@ -3712,6 +3763,34 @@ async function importOneTarget(target,options,progList,isPdfTarget){
   // "Journal-only mode" section), but journal entries still get created and still need their
   // photos attached via /attach-entry-photo, which takes an entryId and needs no tripId at all.
   // Only the place-linked /upload-photo call below actually requires result.tripId.
+  var entryPhotos=0,entryPhotosFailed=0,entryPhotoError='';
+  // Uploads to the step's place (trip Files tab) and into its journal entry's own gallery, which is
+  // what the Journey view shows. Entry failures are counted separately so they can't hide behind a
+  // successful file upload.
+  async function uploadStepPhoto(name,compressed,description,placeId,entryId){
+    var fileOk=false,entryOk=false;
+    if(placeId){
+      try{
+        var fr=await invoke('/upload-photo','POST',{
+          tripId:result.tripId,
+          photo:{name:name,base64:compressed.base64,mimetype:'image/jpeg',sizeBytes:compressed.sizeBytes,description:description,placeId:placeId}
+        });
+        fileOk=!!(fr&&fr.ok);
+        if(fileOk&&fr.fileId)importRefs.push({type:'file',id:fr.fileId});
+      }catch(_e){}
+    }
+    if(entryId){
+      var err='no response';
+      try{
+        var er=await invoke('/attach-entry-photo','POST',{entryId:entryId,photo:{name:name,base64:compressed.base64,sizeBytes:compressed.sizeBytes}});
+        entryOk=!!(er&&er.ok);
+        if(er&&er.error)err=er.error;
+      }catch(e){err=e&&e.message||String(e);}
+      if(entryOk)entryPhotos++;
+      else{entryPhotosFailed++;entryPhotoError=entryPhotoError||err;}
+    }
+    return placeId?fileOk:entryOk;
+  }
   var stepPhotoIds=Object.keys(target.stepPhotosByStepId||{});
   if(options.importPhotos&&(result.tripId||options.journalOnly)&&stepPhotoIds.length){
     var stepPlaceIds=(progress&&progress.stepPlaceIds)||{};
@@ -3735,25 +3814,7 @@ async function importOneTarget(target,options,progList,isPdfTarget){
           var spBuf=await getFileBuffer(spf);
           var spCompressed=await compressUnderCap(spBuf,spf.name,PHOTO_UPLOAD_MAX_BASE64);
           if(!spCompressed){spFailed++;continue;}
-          if(placeIdForStep){
-            var sppr=await invoke('/upload-photo','POST',{
-              tripId:result.tripId,
-              photo:{name:spf.name,base64:spCompressed.base64,mimetype:'image/jpeg',sizeBytes:spCompressed.sizeBytes,description:stepForName?('Polarsteps: '+stepForName.name):'Polarsteps photo',placeId:placeIdForStep}
-            });
-            if(sppr&&sppr.ok){spCount++;if(sppr.fileId)importRefs.push({type:'file',id:sppr.fileId});}else spFailed++;
-          }
-          // Also (or instead, if there's no place) drop it straight into the journal entry's
-          // own photo gallery — this is what actually shows up in the Journey view; the
-          // ctx.files.create() upload above only ever lands on the trip's Files tab.
-          if(entryIdForStep){
-            try{
-              var eppr=await invoke('/attach-entry-photo','POST',{
-                entryId:entryIdForStep,
-                photo:{name:spf.name,base64:spCompressed.base64,sizeBytes:spCompressed.sizeBytes}
-              });
-              if(!placeIdForStep&&eppr&&eppr.ok)spCount++;
-            }catch(_e){}
-          }
+          if(await uploadStepPhoto(spf.name,spCompressed,stepForName?('Polarsteps: '+stepForName.name):'Polarsteps photo',placeIdForStep,entryIdForStep))spCount++;else spFailed++;
           document.getElementById('sub-'+kp+'steppics').textContent=spCount+' / '+totalStepPhotos+' done';
           await new Promise(function(r){setTimeout(r,400);});
         }catch(_e){spFailed++;}
@@ -3762,8 +3823,8 @@ async function importOneTarget(target,options,progList,isPdfTarget){
     var spIc=document.getElementById('ic-'+kp+'steppics');
     if(spIc){spIc.className='prog-icon done';spIc.innerHTML='<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6 9 17l-5-5"/></svg>';}
     document.getElementById('sub-'+kp+'steppics').textContent=spCount+' Polarsteps photo'+(spCount===1?'':'s')+' uploaded'+((spFailed||spSkipped)?' ('+(spFailed+spSkipped)+' skipped)':'');
-    if(spCount)result.log.push({type:'steppics',message:'Uploaded '+spCount+' Polarsteps photo'+(spCount===1?'':'s')+', attached to their places'});
-    if(spSkipped)result.log.push({type:'steppics',message:spSkipped+' Polarsteps photo(s) skipped — their step had no place (no coordinates, or Places import was off)'});
+    if(spCount)result.log.push({type:'steppics',message:'Uploaded '+spCount+' Polarsteps photo'+(spCount===1?'':'s')});
+    if(spSkipped)result.log.push({type:'steppics',message:spSkipped+' Polarsteps photo(s) skipped — their step had no place or journal entry to attach to'});
   }
 
   // Fallback: fetch a step's own Polarsteps-hosted photo (main_media_item_path) when no local
@@ -3773,33 +3834,33 @@ async function importOneTarget(target,options,progList,isPdfTarget){
   // attachment when a full export IS present. The iframe's CSP connect-src is built from this
   // plugin's own granted egress hosts, and polarsteps.s3.amazonaws.com is one of them, so this
   // fetch() is allowed the same way /upload-photo's own calls are.
-  if(options.importPhotos&&result.tripId&&target.polarsteps&&target.polarsteps.steps){
+  if(options.importPhotos&&(result.tripId||options.journalOnly)&&target.polarsteps&&target.polarsteps.steps){
     var stepsNeedingMediaFallback=target.polarsteps.steps.filter(function(s){
       return s.mediaUrl&&!(target.stepPhotosByStepId[s.id]&&target.stepPhotosByStepId[s.id].length);
     });
     if(stepsNeedingMediaFallback.length){
       var mfCount=0,mfFailed=0,mfSkipped=0;
-      var stepPlaceIds2=(progress&&progress.stepPlaceIds)||{};
+      var stepPlaceIds2=(progress&&progress.stepPlaceIds)||{},stepEntryIds2=(progress&&progress.stepEntryIds)||{};
       for(var mstep of stepsNeedingMediaFallback){
-        var placeIdForMedia=stepPlaceIds2[mstep.id];
-        if(!placeIdForMedia){mfSkipped++;continue;}
+        var placeIdForMedia=stepPlaceIds2[mstep.id],entryIdForMedia=stepEntryIds2[mstep.id];
+        if(!placeIdForMedia&&!entryIdForMedia){mfSkipped++;continue;}
         try{
           var mresp=await fetch(mstep.mediaUrl);
           if(!mresp.ok){mfFailed++;continue;}
           var mbuf=await mresp.arrayBuffer();
           var mCompressed=await compressUnderCap(mbuf,mstep.name+'.jpg',PHOTO_UPLOAD_MAX_BASE64);
           if(!mCompressed){mfFailed++;continue;}
-          var mpr=await invoke('/upload-photo','POST',{
-            tripId:result.tripId,
-            photo:{name:mstep.name+'.jpg',base64:mCompressed.base64,mimetype:'image/jpeg',sizeBytes:mCompressed.sizeBytes,description:'Polarsteps: '+mstep.name,placeId:placeIdForMedia}
-          });
-          if(mpr&&mpr.ok){mfCount++;if(mpr.fileId)importRefs.push({type:'file',id:mpr.fileId});}else mfFailed++;
+          if(await uploadStepPhoto(mstep.name+'.jpg',mCompressed,'Polarsteps: '+mstep.name,placeIdForMedia,entryIdForMedia))mfCount++;else mfFailed++;
           await new Promise(function(r){setTimeout(r,400);});
         }catch(_e){mfFailed++;}
       }
+      if(mfFailed+mfSkipped)result.log.push({type:'steppics',message:(mfFailed+mfSkipped)+' step photo(s) could not be fetched from Polarsteps or attached. A full Polarsteps ZIP export includes them.'});
       if(mfCount)result.log.push({type:'steppics',message:'Fetched '+mfCount+' step photo'+(mfCount===1?'':'s')+' directly from Polarsteps (no local export photo found for '+(mfCount===1?'it':'them')+')'});
     }
   }
+
+  if(entryPhotos)result.log.push({type:'journal',message:'Added '+entryPhotos+' photo'+(entryPhotos===1?'':'s')+' to journal entries'});
+  if(entryPhotosFailed)result.log.push({type:'journal',message:entryPhotosFailed+' photo'+(entryPhotosFailed===1?'':'s')+' could not be added to journal entries: '+entryPhotoError});
 
   return {ok:true,tripId:result.tripId,refs:importRefs,log:result.log||[],errors:allErrors};
 }
